@@ -66,14 +66,22 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             descriptions.append("Segmentation is unavailable in this session.")
         if set(depth_cameras) != set(cameras):
             descriptions.append(f"Depth geometry is available only on cameras: {', '.join(depth_cameras)}.")
+    # The top-level camera argument belongs to segment and pixels; triangulate names cameras per observation.
+    needs_camera = any(method in methods for method in ("segment", "pixels"))
     if (not depth_cameras or scene_geometry) and len(calibrated_cameras) >= 2:
         methods.append("triangulate")
-        properties["observations"] = {"type": "array", "minItems": 2, "maxItems": min(3, len(calibrated_cameras)),
+        max_views = min(3, len(calibrated_cameras))
+        properties["observations"] = {"type": "array", "minItems": 2, "maxItems": max_views,
             "items": schema({"camera": {"type": "string", "enum": calibrated_cameras},
                              "pixel": PIXEL}, ("camera", "pixel"))}
-        descriptions.append("method=triangulate requires observations from 2-3 distinct cameras in this snapshot, "
+        # Name only the arguments this schema actually offers, so the text never asks to omit an absent one.
+        other = [name for name in ("camera", "points", "prompt", "point")
+                 if (needs_camera if name == "camera" else name in properties)]
+        omit = ("Omit " + (", ".join(other[:-1]) + " and " + other[-1] if len(other) > 1 else other[0]) + ". ") if other else ""
+        descriptions.append(f"method=triangulate requires observations from {'2' if max_views == 2 else f'2-{max_views}'} "
+                            "distinct cameras in this snapshot, "
                             "each {camera,pixel:[row,col]} identifying the SAME physical point. "
-                            "Omit camera, points, prompt and point. Uses RGB pinhole calibration to return geometry.valid, "
+                            + omit + "Uses RGB pinhole calibration to return geometry.valid, "
                             "reasons, ray_angle_deg and reprojection_errors_px; point_xyz exists only when valid. "
                             "No automatic correspondence matching: low reprojection error does not prove identity. "
                             "Do not match independent mask centers. Use distinct viewpoints and undistorted images.")
@@ -107,7 +115,7 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
         required = ("method", "snapshot_id") if "triangulate" in methods else ("method", "snapshot_id", "camera")
         specs.append(ToolSpec("locate", description,
             schema({"method": {"type": "string", "enum": methods},
-                    "snapshot_id": {"type": "string", "minLength": 1}, "camera": camera,
+                    "snapshot_id": {"type": "string", "minLength": 1}, **({"camera": camera} if needs_camera else {}),
                     **properties}, required), True))
     return specs
 
