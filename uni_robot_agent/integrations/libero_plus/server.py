@@ -17,6 +17,7 @@ def parser(*, suites=tuple(BUDGETS), description=__doc__, port=18781):
 
 
 def prepare(args, *, benchmark_name="libero_plus", revision=REVISION):
+    import hashlib
     import os
     import yaml
 
@@ -59,7 +60,8 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION):
     if base_suite is None and args.max_steps is None:
         raise ValueError("Supply --max-steps for a suite without a declared default")
     max_steps = args.max_steps or BUDGETS[base_suite]
-    env = OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(index),
+    bddl_path = Path(suite.get_task_bddl_file_path(index))
+    env = OffScreenRenderEnv(bddl_file_name=str(bddl_path),
                             camera_names=list(CAMERAS), camera_heights=256, camera_widths=256,
                             camera_depths=args.depth, horizon=max_steps + args.settle_steps, ignore_done=True)
     try:
@@ -71,8 +73,13 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION):
         # The final settling observation has passed through the corruption wrapper.
         if env.check_success():
             raise ValueError("Task is already successful after settling; reject this initial state")
-        return LiberoAdapter(env, obs, episode_id=args.run_id, instruction=task.language,
+        # PRO variants can change the BDDL goal and language while retaining the base filename.
+        instruction = env.language_instruction if benchmark_name == "libero_pro" else task.language
+        if not instruction or not instruction.strip():
+            raise ValueError("The selected task has no language instruction")
+        return LiberoAdapter(env, obs, episode_id=args.run_id, instruction=instruction,
             metadata={"benchmark": benchmark_name, "native_revision": revision, "suite": args.suite,
+                      "bddl_sha256": hashlib.sha256(bddl_path.read_bytes()).hexdigest(),
                       "task_id": task.name, "task_index": index, "init_state_index": args.init_state_index,
                       "seed": args.seed, "settle_steps": args.settle_steps, "max_steps": max_steps,
                       "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb"},
