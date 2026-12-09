@@ -77,7 +77,8 @@ def create_native(task, app, output, *, root):
     return env
 
 
-def plan_eef_step(env, robots, action, *, ik_joint_delta_guard=False, slot=0, joint_holds=None, solve=None):
+def plan_eef_step(env, robots, action, *, ik_joint_delta_guard=False, slot=0, joint_holds=None, solve=None,
+                  current_joints=None):
     """Validate native IK targets, optionally rejecting large joint deltas before physics."""
     import numpy as np
 
@@ -89,7 +90,9 @@ def plan_eef_step(env, robots, action, *, ik_joint_delta_guard=False, slot=0, jo
             diagnostics[arm] = {"held_joints": True}
             continue
         manager = env.robot_manager
-        current = np.asarray(manager.get_joint(robot)[slot], dtype=float)
+        # A solve-only preview plans from stated joints; execution always reads the measured ones.
+        current = np.asarray(manager.get_joint(robot)[slot] if current_joints is None else current_joints[arm],
+                             dtype=float)
         result = (solve(arm, action[f"{arm}_ee_pose"], current) if solve is not None else
                   manager.solve_ik(target_pose=action[f"{arm}_ee_pose"], env_idx=slot, robot=robot))
         diagnostics[arm] = {"ik_status": result["status"], "current_joints": current.tolist(),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager, nullcontext
 import math
 import time
 from pathlib import Path
@@ -25,6 +26,7 @@ from uni_robot_agent.integrations.robodojo.environment.kinematics import (
     physical_opening,
     transform,
 )
+from uni_robot_agent.integrations.robodojo.environment.kinematics import pose as kinematic_pose
 from uni_robot_agent.integrations.robodojo.environment.native_compat import native_call, plan_eef_step
 from uni_robot_agent.services.environment.contracts import (
     GoalRegionRequest,
@@ -139,6 +141,7 @@ class Adapter:
         from .ik.curobo import acquire_solvers
         self.ik_solvers = self._native_call(self.env, self._solver_factory or acquire_solvers)
         self.description.metadata["goal_region_search"] = True
+        self.description.metadata["pose_plan_preview"] = True
         return self.read_state()
 
     def _initialize_robot_geometry(self):
@@ -285,6 +288,66 @@ class Adapter:
                         self.fk.root(arm), self.robots[arm].entity_origin_pose,
                         guard=self.ik_joint_delta_guard)
 
+    def _ik_roots(self):
+        roots = []
+        for wrapper in self.ik_solvers.values():
+            planner = getattr(wrapper, "planner", None)
+            for item in (getattr(planner, "ik_solver", None), getattr(wrapper, "extra", None)):
+                if item is not None and all(item is not root for root in roots):
+                    roots.append(item)
+        return roots
+
+    @contextmanager
+    def _preserved_ik_sampling(self):
+        """Solve-only previews must not advance the IK seed samplers that later executed steps draw from."""
+        import copy
+        import random
+
+        import torch
+
+        def sample_buffers(roots):
+            found, seen, stack = [], set(), [(root, 0) for root in roots]
+            while stack:
+                item, depth = stack.pop()
+                if id(item) in seen or depth > 8:
+                    continue
+                seen.add(id(item))
+                if type(item).__name__ == "SampleBuffer" and hasattr(item, "sequencer"):
+                    found.append(item)
+                    continue
+                if not type(item).__module__.startswith("curobo") or not hasattr(item, "__dict__"):
+                    continue
+                for value in vars(item).values():
+                    values = (value.values() if isinstance(value, dict) else
+                              value if isinstance(value, (list, tuple)) else (value,))
+                    stack.extend((child, depth + 1) for child in values
+                                 if type(child).__module__.startswith("curobo"))
+            return found
+
+        roots_before = self._ik_roots()
+        buffers = sample_buffers(roots_before)
+        saved = [(buffer, copy.deepcopy(buffer.sequencer),
+                  buffer._int_gen.get_state().clone() if getattr(buffer, "_sample_buffer", None) is not None else None)
+                 for buffer in buffers]
+        rng = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+               torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+        try:
+            yield len(buffers)
+        finally:
+            # A solver created lazily during the preview (the 128-seed fallback) must look freshly created.
+            new_roots = [root for root in self._ik_roots() if all(root is not old for old in roots_before)]
+            for buffer in sample_buffers(new_roots):
+                buffer.reset()
+            for buffer, sequencer, generator in saved:
+                buffer.sequencer = sequencer
+                if generator is not None:
+                    buffer._int_gen.set_state(generator)
+            random.setstate(rng[0])
+            np.random.set_state(rng[1])
+            torch.set_rng_state(rng[2])
+            if rng[3] is not None:
+                torch.cuda.set_rng_state_all(rng[3])
+
     def _solve_ik(self, arm, target, current):
         recovery = self._recovery(arm)
         return self._native_call(self.env, lambda _: recovery.solve(target, current))
@@ -298,11 +361,64 @@ class Adapter:
         if request.arm not in self.robots:
             raise RequestRejected("Unknown arm")
         recovery = self._recovery(request.arm)
-        result = self._native_call(self.env, lambda _: search(
-            recovery, self.fk.fk[request.arm], state.arms[request.arm].joints, request.goal,
+        current = state.arms[request.arm].joints
+        if request.current_joints is not None:
+            if len(request.current_joints) != len(current):
+                raise RequestRejected("Preview joints do not match the arm")
+            current = request.current_joints
+        preview = self._preserved_ik_sampling() if request.current_joints is not None else nullcontext()
+        with preview:
+            result = self._native_call(self.env, lambda _: search(
+                recovery, self.fk.fk[request.arm], current, request.goal,
             request.position_tolerance_m, request.orientation_tolerance_rad,
         ))
         return GoalRegionReply(state_version=state.state_version, **result)
+
+    def plan_pose(self, request) -> dict[str, Any]:
+        """Plan one pose step exactly as step_pose would, from stated joints; no physics, no state change."""
+        self._active()
+        state = self.read_state()
+        if request.expected_state_version != state.state_version:
+            raise RequestRejected("Pose-plan observation is stale")
+        command = request.command
+        self._complete(command)
+        if command.solver != "native":
+            raise RequestRejected("Pose-plan preview supports the native solver only")
+        if set(request.joints) != set(self.robots):
+            raise RequestRejected("Pose-plan preview requires joints for both arms")
+        joints = {}
+        for name, values in request.joints.items():
+            values = np.asarray(values, dtype=float)
+            if values.shape != (len(self._joint_limits(name)),) or not np.isfinite(values).all():
+                raise RequestRejected(f"Invalid {name} preview joints")
+            joints[name] = values
+        holds = {name: target for name, target in command.arms.items() if isinstance(target, JointTarget)}
+        for name, target in holds.items():
+            self._check_joint_target(name, target)
+        action = {}
+        for name, target in command.arms.items():
+            if isinstance(target, ArmCommand):
+                action[f"{name}_ee_pose"] = native_pose(target.pose.position, target.pose.quaternion)
+                action[f"{name}_ee_joint_state"] = [target.gripper]
+        with self._preserved_ik_sampling() as preserved:
+            plan = plan_eef_step(
+                self.env, self.robots, action, ik_joint_delta_guard=self.ik_joint_delta_guard,
+                slot=self.slot, joint_holds={name: target.model_dump() for name, target in holds.items()},
+                solve=self._solve_ik, current_joints=joints,
+            )
+        plan["preserved_ik_samplers"] = preserved
+        reply = {"accepted": bool(plan["accepted"]), "state_version": state.state_version}
+        if not plan["accepted"]:
+            return {**reply, "diagnostics": plan}
+        commands = plan.pop("commands")
+        predicted, commanded = {}, {}
+        for name, value in commands.items():
+            q = np.asarray(value["joints"], dtype=float)
+            site = kinematic_pose(self.fk.root(name) @ self.fk.fk[name].matrix(q))
+            predicted[name] = {"position": [float(v) for v in site["position"]],
+                               "quaternion": [float(v) for v in site["quaternion_wxyz"]]}
+            commanded[name] = [float(v) for v in q]
+        return {**reply, "commanded_joints": commanded, "predicted_poses": predicted, "diagnostics": plan}
 
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         self._active()

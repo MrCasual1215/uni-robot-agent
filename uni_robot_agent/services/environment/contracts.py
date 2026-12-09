@@ -213,6 +213,8 @@ class GoalRegionRequest(Contract):
     position_tolerance_m: FiniteFloat = Field(gt=0)
     orientation_tolerance_rad: FiniteFloat = Field(gt=0)
     expected_state_version: int = Field(ge=0, strict=True)
+    # Solve-only previews state hypothetical joints; omitted means the measured joints.
+    current_joints: list[FiniteFloat] | None = None
 
 
 class GoalRegionReply(Contract):
@@ -226,6 +228,21 @@ class GoalRegionReply(Contract):
         if self.found != (self.pose is not None):
             raise ValueError("A found goal must have exactly one candidate pose")
         return self
+
+
+class PosePlanRequest(Contract):
+    """Solve-only query: plan one pose command from stated joints, exactly as a step would; no physics."""
+    command: PoseCommand
+    joints: dict[str, list[FiniteFloat]]
+    expected_state_version: int = Field(ge=0, strict=True)
+
+
+class PosePlanReply(Contract):
+    accepted: bool
+    state_version: int = Field(ge=0, strict=True)
+    commanded_joints: dict[str, list[FiniteFloat]] = Field(default_factory=dict)
+    predicted_poses: dict[str, Pose] = Field(default_factory=dict)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class CaptureRequest(Contract):

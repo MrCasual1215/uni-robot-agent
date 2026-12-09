@@ -4,6 +4,8 @@ from typing import Any, Protocol
 from .contracts import (
     GoalRegionRequest,
     GoalRegionReply,
+    PosePlanRequest,
+    PosePlanReply,
     ActionCommand,
     EnvironmentDescription,
     EnvironmentState,
@@ -43,6 +45,11 @@ class PathBackend(Protocol):
 class GoalRegionBackend(Protocol):
     """Optional solve-only capability; not required by other integrations."""
     def solve_goal_region(self, request: GoalRegionRequest) -> GoalRegionReply: ...
+
+
+class PosePlanBackend(Protocol):
+    """Optional solve-only planning of one pose step from stated joints."""
+    def plan_pose(self, request: PosePlanRequest) -> PosePlanReply: ...
 
 
 class DeviceBackend(Protocol):

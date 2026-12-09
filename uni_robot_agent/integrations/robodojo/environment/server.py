@@ -62,6 +62,9 @@ class _OwnerThreadBackend:
     def solve_goal_region(self, request):
         return self._call(self.backend.solve_goal_region, request)
 
+    def plan_pose(self, request):
+        return self._call(self.backend.plan_pose, request)
+
     def preview_joints(self, commands):
         return self._call(self.backend.preview_joints, commands)
 
@@ -176,6 +179,9 @@ def main(argv=None, *, integration="robodojo", runtime=native_compat):
         "/log/file": "kit.log",
     }
     kit_args = " ".join(f"--{key}={kit / value}" for key, value in settings.items())
+    # The episode server advances Kit only on tool requests, so a long model turn idles the main loop.
+    # The hang detector would then ask through a desktop dialog whether to crash the simulation.
+    kit_args += " --/app/hangDetector/enabled=false"
     app = None
     adapter = None
     try:

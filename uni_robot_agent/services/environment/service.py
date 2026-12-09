@@ -13,6 +13,8 @@ from typing import Any
 from uni_robot_agent.services.environment.contracts import (
     GoalRegionRequest,
     GoalRegionReply,
+    PosePlanRequest,
+    PosePlanReply,
     ActionReply,
     CaptureRequest,
     EpisodeInfo,
@@ -53,6 +55,8 @@ class EnvironmentService:
         metadata = self._info.environment.metadata
         if metadata.get("goal_region_search") and "goal_region_search" not in self._info.capabilities:
             self._info.capabilities.append("goal_region_search")
+        if metadata.get("pose_plan_preview") and "pose_plan_preview" not in self._info.capabilities:
+            self._info.capabilities.append("pose_plan_preview")
         payloads = metadata.pop("artifact_payloads", {})
         if payloads:
             metadata.setdefault("artifacts", {}).update({
@@ -245,6 +249,25 @@ class EnvironmentService:
                 result = GoalRegionReply.model_validate(self.backend.solve_goal_region(request))
                 if result.state_version != request.expected_state_version:
                     raise RequestRejected("Goal-region result is stale")
+                result = result.model_dump(mode="json")
+            except Exception as error:
+                self._fail(identity, error, "not_started")
+                raise
+            self._complete(identity, result)
+            return result
+
+    def plan_pose(self, identity: RequestIdentity, request: PosePlanRequest) -> dict:
+        """Solve-only planning from stated joints; never advances physics."""
+        with self._motion_lock:
+            self._begin(identity)
+            try:
+                if "pose_plan_preview" not in self._info.capabilities:
+                    raise RequestRejected("Environment does not support pose-plan preview")
+                if self.backend.read_state().state_version != request.expected_state_version:
+                    raise RequestRejected("Pose-plan observation is stale")
+                result = PosePlanReply.model_validate(self.backend.plan_pose(request))
+                if result.state_version != request.expected_state_version:
+                    raise RequestRejected("Pose-plan result is stale")
                 result = result.model_dump(mode="json")
             except Exception as error:
                 self._fail(identity, error, "not_started")

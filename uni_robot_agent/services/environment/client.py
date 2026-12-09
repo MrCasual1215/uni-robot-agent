@@ -12,6 +12,8 @@ from uni_robot_agent.artifacts.mirror import RemoteArtifactMirror
 from uni_robot_agent.services.environment.contracts import (
     GoalRegionRequest,
     GoalRegionReply,
+    PosePlanRequest,
+    PosePlanReply,
     ActionReply,
     CaptureRequest,
     EpisodeInfo,
@@ -143,6 +145,9 @@ class EnvironmentClient:
 
     def solve_goal_region(self, request: GoalRegionRequest) -> GoalRegionReply:
         return GoalRegionReply.model_validate(self._post("goal-regions", request))
+
+    def plan_pose(self, request: PosePlanRequest) -> PosePlanReply:
+        return PosePlanReply.model_validate(self._post("pose-plans", request))
 
     def capture(self, request: CaptureRequest) -> dict:
         return self._post("captures", request)

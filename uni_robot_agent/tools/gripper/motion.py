@@ -29,6 +29,7 @@ from uni_robot_agent.services.environment.contracts import (
     PathCommand,
     Pose,
     PoseCommand,
+    PosePlanRequest,
     RequestRejected,
     StepReceipt,
     StepRequest,
@@ -578,6 +579,141 @@ class MotionExecutor:
         feedback["action"] = request.action
         return feedback
 
+    def preview_move(self, request: MoveRequest, *, steps: int | None = None) -> dict:
+        """Roll move() out kinematically: the same waypoints, strict IK, joint-jump guard and one goal-region
+        recovery per call, planned from predicted joints. Nothing is executed and no physics advances. Each accepted
+        waypoint is assumed reached exactly; contacts, held objects, dynamics and gripper motion are not simulated.
+        ``steps`` may exceed one call's 24: the rollout then continues as consecutive move calls."""
+        if self.wholepath:
+            raise RequestRejected("Move preview supports stepwise execution only")
+        if not hasattr(self.backend, "plan_pose"):
+            raise RequestRejected("Environment does not support move preview")
+        total = request.max_steps if steps is None else int(steps)
+        if not 1 <= total <= 240:
+            raise RequestRejected("Preview steps must be 1..240")
+        targets = {target.arm: target for target in request.targets}
+        participants = self._participants([target.arm for target in request.targets])
+        start = self._state()
+        metadata = self.backend.description.metadata
+        profile = request.parameters(motion_profiles(metadata.get("motion_profiles")))
+        joints = {name: [float(v) for v in arm.joints] for name, arm in start.arms.items()}
+        initial = {name: np.asarray(values, dtype=float) for name, values in joints.items()}
+        poses = {name: _pose_values(arm.control_pose) for name, arm in start.arms.items()}
+        held = self._held(start)
+        executed, calls = 0, 0
+        reason, evidence, goal_recovery = "max_steps", None, None
+        largest = {"joint_change_rad": 0.0, "arm": None, "joint_index": None, "at_step": None}
+        path = {name: 0.0 for name in participants}
+        limit, preserved = None, 0
+        trackers: dict[str, PoseTracker] = {}
+        while executed < total:
+            # One move call: fresh trackers from the predicted pose, at most 24 steps, one recovery attempt.
+            calls += 1
+            call_steps = min(24, total - executed)
+            trackers = {
+                name: PoseTracker(
+                    initial_pose=poses[name], target_xyz=targets[name].pose[:3],
+                    target_quaternion=rpy_to_quaternion(targets[name].pose[3:]),
+                    gripper=(start.arms[name].gripper_command if targets[name].gripper is None
+                             else targets[name].gripper),
+                    rotation_radius_m=self.arms[name].rotation_radius_m, profile=profile)
+                for name in participants
+            }
+            recovery_attempted, done_in_call, reason = False, 0, "max_steps"
+            while done_in_call < call_steps:
+                command_arms = dict(held)
+                command_arms.update({name: ArmCommand(pose=_pose(tracker.waypoint()), gripper=tracker.gripper)
+                                     for name, tracker in trackers.items()})
+                reply = self.backend.plan_pose(PosePlanRequest(
+                    command=PoseCommand(arms=command_arms), joints=joints,
+                    expected_state_version=start.state_version))
+                diagnostics = reply.diagnostics
+                preserved = max(preserved, int(diagnostics.get("preserved_ik_samplers") or 0))
+                for arm in diagnostics.get("arms", {}).values():
+                    if isinstance(arm, dict) and arm.get("joint_delta_limit_rad") is not None:
+                        limit = arm["joint_delta_limit_rad"]
+                if not reply.accepted:
+                    reason, evidence = "planning_rejected", _rejection_evidence(diagnostics)
+                    failed_arm = diagnostics.get("arm")
+                    if (not recovery_attempted and failed_arm in trackers
+                            and diagnostics.get("reason") in {"ik_failed", "joint_jump_rejected", "ik_candidate_rejected"}
+                            and metadata.get("goal_region_search")):
+                        recovery_attempted = True
+                        tracker = trackers[failed_arm]
+                        recovered = self.backend.solve_goal_region(GoalRegionRequest(
+                            arm=failed_arm, goal=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
+                            position_tolerance_m=profile.position_tolerance_m,
+                            orientation_tolerance_rad=profile.orientation_tolerance_rad,
+                            expected_state_version=start.state_version, current_joints=joints[failed_arm],
+                        ))
+                        goal_recovery = {"arm": failed_arm, "at_step": executed, "trigger": evidence,
+                                         **recovered.model_dump(mode="json")}
+                        if recovered.found:
+                            tracker.set_execution_goal(recovered.pose)
+                            reason, evidence = "max_steps", None
+                            continue
+                    break
+                new_poses = {name: np.r_[p.position, p.quaternion] for name, p in reply.predicted_poses.items()}
+                unsafe = []
+                for name in self.arms:
+                    moved = float(np.linalg.norm(new_poses[name][:3] - poses[name][:3]))
+                    rotated = quaternion_distance(new_poses[name][3:], poses[name][3:])
+                    translation_limit, rotation_limit = (.2, .8) if name in participants else (.05, .25)
+                    if moved > translation_limit or rotated > rotation_limit:
+                        unsafe.append(name)
+                for name, values in reply.commanded_joints.items():
+                    delta = np.asarray(values, dtype=float) - np.asarray(joints[name], dtype=float)
+                    if name in path:
+                        path[name] += float(np.linalg.norm(delta))
+                    index = int(np.argmax(np.abs(delta)))
+                    if abs(float(delta[index])) > largest["joint_change_rad"]:
+                        largest = {"joint_change_rad": abs(float(delta[index])), "arm": name,
+                                   "joint_index": index, "at_step": executed + 1}
+                joints = {**joints, **{name: list(values) for name, values in reply.commanded_joints.items()}}
+                poses = {**poses, **new_poses}
+                executed += 1
+                done_in_call += 1
+                failures = {}
+                for name, tracker in trackers.items():
+                    failure = tracker.update(poses[name])
+                    if failure is not None:
+                        failures[name] = {"stop_reason": failure[0], **failure[1]}
+                if unsafe:
+                    reason, evidence = "unsafe_motion", {"unsafe_arms": unsafe}
+                    break
+                if all(tracker.reached for tracker in trackers.values()):
+                    reason = "pose_reached"
+                    break
+                if failures:
+                    name = next(iter(failures))
+                    reason = failures[name]["stop_reason"]
+                    evidence = {"arm": name, **failures[name], "failures": failures}
+                    break
+            if reason != "max_steps":
+                break
+        arms = {}
+        for name, tracker in trackers.items():
+            final = poses[name]
+            net = np.asarray(joints[name], dtype=float) - initial[name]
+            arms[name] = {
+                "target_pose": [*tracker.target_xyz.tolist(), *quaternion_to_rpy(tracker.target_quaternion).tolist()],
+                "predicted_pose": [*final[:3].tolist(), *quaternion_to_rpy(final[3:]).tolist()],
+                "position_error_m": tracker.position_error, "orientation_error_rad": tracker.orientation_error,
+                "pose_reached": tracker.reached, "joint_path_rad": path[name],
+                "net_joint_change_rad": net.tolist(), "max_net_joint_change_rad": float(np.max(np.abs(net))),
+            }
+        return {
+            "preview": True, "physical_steps": 0, "state_version": start.state_version,
+            "predicted_stop_reason": reason, "stop_evidence": evidence,
+            "pose_reached": bool(trackers) and all(tracker.reached for tracker in trackers.values()),
+            "predicted_steps": executed, "predicted_move_calls": calls, "requested_steps": total,
+            "profile": request.profile, "goal_recovery": goal_recovery,
+            "largest_step_joint_change": largest, "joint_delta_limit_rad": limit, "arms": arms,
+            "preserved_ik_samplers": preserved,
+            "assumption": "kinematic rollout: each accepted waypoint is assumed reached exactly; contacts, held "
+                          "objects, dynamics and gripper motion are not simulated, so a real move can differ",
+        }
+
     def hold(self, request: HoldRequest) -> dict:
         feedback = self._stationary(request.steps, {})
         feedback["action"] = "hold"
@@ -646,3 +782,6 @@ class ClientPrimitiveBackend:
 
     def preview_joints(self, commands) -> dict:
         return self.client.preview(commands)
+
+    def plan_pose(self, request):
+        return self.client.plan_pose(request)
