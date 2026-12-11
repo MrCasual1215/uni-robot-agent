@@ -82,7 +82,7 @@
     ],
     "make_kong": [
       "Keep both arms still at their starting poses until the opponent has pushed out one tile and its arm has gone back; moving earlier fails the task.",
-      "Declare the kong: push the three tiles in your own row that match the discarded tile down so they lie flat on the table, and leave every other tile in your row standing upright.",
+      "Declare the kong: push the three tiles in your own row that match the discarded tile down so they lie flat on the table, and leave every other tile in your row standing upright. Do not touch the replacement tile before the kong is declared: until then it must keep its original pose on the stack.",
       "Then draw the replacement tile: pick up the top tile of the stack lying flat on the left side of the table and stand it upright, the right way up, tight against the right-hand end of your own row.",
       "Open both grippers when you have finished."
     ],
